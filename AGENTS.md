@@ -533,3 +533,15 @@
   LiveLocked still stops it. New read-only `run_compounder.py watch` (the bot's status/events/trades files only; no
   key, no API call): money, loss floor, open trades with stop-loss and P&L at the stop, closed trades, activity in
   plain words. No strategy, risk, breaker or mandate change. Tests: 77 compounder, 298 with test_carry_profile.py.
+- 26 November 2026, 00:02 IST (user: "stop the trading right now, we will again continue tomorrow morning"): the live
+  CoinDCX bot (mandate dad345119f) was stopped through its own STOP flag; no order was needed (no position, no
+  pending exit; money Rs 999.21, floor Rs 900; hourly checks 22:30 and 23:30 IST found no signal). Restart fixes:
+  `live` clears a STOP flag older than its own start (a newer one is still obeyed), and go-live/resume wait for the
+  new bot's own report (an old status.json no longer reads as LIVE BOT RUNNING). New `resume-live` (human, TTY):
+  restarts the last activated live bot in the background with the same mandate, receipt, loss floor and trade
+  history; no test trade or phrase; refuses without a matching receipt or when the bot halted for good. No strategy,
+  risk, breaker or mandate change. Tests: 81 compounder, 302 with test_carry_profile.py.
+- 26 November 2026, 00:10 IST (user: "the logs on terminals are still running please stop them as well"): closed the
+  user's `watch` view (SIGTERM; read-only process, the only project process on a terminal). `watch` now shows
+  "STOPPED by you at HH:MM" after an operator stop (not NOT RESPONDING) and closes itself. The 8 PAPER bots keep
+  running in the background (no terminal, no real money). Tests: 82 compounder, 303 with test_carry_profile.py.

@@ -399,3 +399,172 @@ def test_watch_follows_the_running_live_bot(tmp_path, monkeypatch, capsys):
     capsys.readouterr()
     rc.cmd_watch(None, 5.0, once=True)
     assert "OPENED SHORT TRX" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------- stop at night, resume in the morning (26 Nov 2026)
+def _live_env(tmp_path, monkeypatch):
+    """A temp repo with a LIVE intraday mandate (Rs 100 limit), a key file outside it, TTY input."""
+    import sys as _sys
+    import requests
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    for name in ("mandate_paper_coindcx_rs1000_daily.json", "mandate_paper_coindcx_rs1000_intraday.json"):
+        shutil.copy(rc.DOCS / name, docs / name)
+    monkeypatch.setattr(rc, "DOCS", docs)
+    monkeypatch.setattr(rc, "ROOT", tmp_path / "repo")
+    monkeypatch.setattr(rc, "LIVE_LOCK", tmp_path / "coindcx-live.lock")
+    monkeypatch.setattr(rc, "run_dir_for", lambda m, d: tmp_path / "run" / f"{m['mode'].lower()}-{d[:10]}")
+    key = tmp_path / "keys" / "coindcx_api.json"
+    key.parent.mkdir()
+    key.write_text(json.dumps({"key": "K", "secret": "S"}))
+    key.chmod(0o600)
+    monkeypatch.setattr(rc, "DCX_KEY_PATH", key)
+    monkeypatch.setattr(requests, "get", lambda url, timeout=None: _Resp([{"symbol": "USDTINR",
+                                                                             "conversion_price": 106.0}]))
+    monkeypatch.setattr(_sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(rc, "_live_bot_running", lambda: None)
+    path = rc.cmd_make_dcx_mandate("intraday", 1000.0, 100.0)
+    mandate, digest = rc.load_mandate(path)
+    return path, mandate, digest, rc.run_dir_for(mandate, digest)
+
+
+def _popen_factory(started, *, write_status=True):
+    class FakePopen:     # the started bot writes its first report, like the real runner
+        def __init__(self, cmd, **kw):
+            started.append((cmd, kw))
+            self.pid = 4242
+            if write_status:
+                m, d = rc.load_mandate(Path(cmd[cmd.index("--mandate") + 1]))
+                run = rc.run_dir_for(m, d)
+                run.mkdir(parents=True, exist_ok=True)
+                (run / "status.json").write_text(json.dumps({"after_tax_equity_inr": 999.21,
+                                                             "next_decision_utc": "2026-11-26T04:00+00:00"}))
+
+        def poll(self):
+            return None
+    return FakePopen
+
+
+def _old_file(path, text, age_s=3600):
+    import os
+    import time
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    t = time.time() - age_s
+    os.utime(path, (t, t))
+
+
+def test_resume_live_restarts_the_stopped_bot_without_a_new_test_trade(tmp_path, monkeypatch, capsys):
+    import subprocess
+    from compounder.coindcx_live import activation_phrase
+    path, mandate, digest, run = _live_env(tmp_path, monkeypatch)
+    started = []
+    monkeypatch.setattr(subprocess, "Popen", _popen_factory(started))
+    with pytest.raises(SystemExit, match="No live bot to resume"):
+        rc.cmd_dcx_resume_live(None)
+    (tmp_path / "coindcx-live.lock").write_text(json.dumps({"pid": 99999, "mandate": digest[:10]}))  # stopped bot
+    with pytest.raises(SystemExit, match=r"Cannot resume this bot \(NO_HUMAN_ACTIVATION_RECEIPT\)"):
+        rc.cmd_dcx_resume_live(None)
+    assert started == []
+    run.mkdir(parents=True, exist_ok=True)
+    (run / "activation_receipt.json").write_text(json.dumps({"mandate_hash": digest,
+                                                             "typed": activation_phrase(digest)}))
+    _old_file(run / "STOP", "set by operator\n")
+    _old_file(run / "status.json", json.dumps({"after_tax_equity_inr": 999.21,
+                                               "next_decision_utc": "2026-11-25T18:00+00:00"}))
+    rc.cmd_dcx_resume_live(None)
+    out = capsys.readouterr().out
+    cmd, kw = started[0]
+    assert cmd[-3:] == ["live", "--mandate", str(path)] and kw["start_new_session"] is True
+    assert "LIVE BOT RUNNING (process 4242)" in out and "Next decision: 09:30 IST" in out
+    assert "PLACE ONE TEST ORDER" not in out
+
+
+def test_resume_live_refuses_a_bot_stopped_for_good_and_needs_a_human(tmp_path, monkeypatch):
+    import subprocess
+    import sys as _sys
+    from compounder.coindcx_live import activation_phrase
+    from compounder.runner import IntradayRunner
+    path, mandate, digest, run = _live_env(tmp_path, monkeypatch)
+    run.mkdir(parents=True, exist_ok=True)
+    (run / "activation_receipt.json").write_text(json.dumps({"mandate_hash": digest,
+                                                             "typed": activation_phrase(digest)}))
+    md, broker, api = _fake_dcx()
+    r = IntradayRunner(rc.build_config(mandate, digest), md, broker)
+    r.state.halted = "LOSS_LIMIT"
+    r.journal.save(r.state)
+    started = []
+    monkeypatch.setattr(subprocess, "Popen", _popen_factory(started))
+    with pytest.raises(SystemExit, match=r"stopped for good \(LOSS_LIMIT\)"):
+        rc.cmd_dcx_resume_live(path)
+    monkeypatch.setattr(_sys.stdin, "isatty", lambda: False)
+    with pytest.raises(SystemExit, match="must be run by a human in a terminal"):
+        rc.cmd_dcx_resume_live(path)
+    assert started == []
+
+
+def test_live_start_clears_last_nights_stop_flag_but_obeys_a_new_one(tmp_path, monkeypatch):
+    import os
+    import time
+    from compounder.coindcx_live import CoinDCXLiveGate
+    md, broker, api = _fake_dcx()
+    seen = []
+
+    class FakeRunner:
+        def __init__(self, cfg, md_, broker_):
+            pass
+
+        def run_forever(self):
+            seen.append((tmp_path / "run" / "STOP").exists())
+    monkeypatch.setattr(CoinDCXLiveGate, "verify", lambda self: None)
+    monkeypatch.setattr(rc, "_dcx_parts", lambda m: (md, broker))
+    monkeypatch.setattr(rc, "_live_bot_running", lambda: None)
+    monkeypatch.setattr(rc, "LIVE_LOCK", tmp_path / "coindcx-live.lock")
+    monkeypatch.setattr(rc, "run_dir_for", lambda m, d: tmp_path / "run")
+    monkeypatch.setattr(rc, "runner_class", lambda cfg: FakeRunner)
+    mandate, digest = rc.load_mandate(rc.DOCS / "mandate_paper_coindcx_rs1000_intraday.json")
+    _old_file(tmp_path / "run" / "STOP", "set by operator\n")
+    rc.cmd_dcx_live(mandate, digest)
+    assert seen == [False]                       # the stop from last night does not end the new start
+    stop = tmp_path / "run" / "STOP"
+    stop.write_text("set by operator\n")
+    t = time.time() + 3600
+    os.utime(stop, (t, t))                       # a stop sent while this start was under way
+    rc.cmd_dcx_live(mandate, digest)
+    assert seen == [False, True]
+
+
+def test_go_live_does_not_mistake_an_old_report_for_the_new_bot(tmp_path, monkeypatch):
+    import subprocess
+    import time
+    path, mandate, digest, run = _live_env(tmp_path, monkeypatch)   # the same mandate go-live writes
+    _old_file(run / "status.json", json.dumps({"after_tax_equity_inr": 999.21,
+                                               "next_decision_utc": "2026-11-25T18:00+00:00"}))
+    md, broker, api = _fake_dcx()
+    monkeypatch.setattr(rc, "_dcx_parts", lambda m: (md, broker))
+    monkeypatch.setattr("builtins.input", _typed)
+    monkeypatch.setattr(subprocess, "Popen", _popen_factory([], write_status=False))
+    monkeypatch.setattr(time, "sleep", lambda s: None)
+    with pytest.raises(SystemExit, match="has not reported yet"):
+        rc.cmd_dcx_go_live("intraday", 1000.0, 100.0)
+
+
+def test_watch_shows_a_stopped_bot_and_closes_itself(tmp_path, monkeypatch, capsys):
+    import time
+    live = json.loads((rc.DOCS / "mandate_paper_coindcx_rs1000_intraday.json").read_text())
+    live.update(mode="LIVE")
+    run = tmp_path / "run"
+    _write_watch_files(run, age_s=600)
+    with open(run / "events.jsonl", "a") as f:
+        f.write("\n" + json.dumps({"ts_ms": int(time.time() * 1000) - 500_000, "kind": "LOOP_STOPPED_BY_OPERATOR",
+                                   "positions": []}) + "\n")
+    text = rc.render_watch(run, live, time.time())
+    assert "Bot: STOPPED by you at" in text and "start it again with resume-live" in text
+    assert "NOT RESPONDING" not in text and "Next hourly check" not in text and "Bot stopped by you" in text
+
+    def no_sleep(s):
+        raise AssertionError("the view kept refreshing a stopped bot")
+    monkeypatch.setattr(rc, "_watch_target", lambda p: (live, run))
+    monkeypatch.setattr(time, "sleep", no_sleep)
+    rc.cmd_watch(None, 5.0, once=False)
+    assert "The bot is stopped, so this view has closed." in capsys.readouterr().out

@@ -3,6 +3,7 @@
 
   run_compounder.py board                     one table with every practice bot
   run_compounder.py watch   [--mandate FILE]   live view of the live bot's trades (read-only; Ctrl+C closes it)
+  run_compounder.py resume-live               start the stopped live CoinDCX bot again (same limits, no test trade)
   run_compounder.py paper   [--mandate FILE]   run the PAPER bot forever (Ctrl+C or `stop` to end)
   run_compounder.py status  [--mandate FILE]   print the heartbeat, open positions and trade totals
   run_compounder.py trades  [--mandate FILE]   print the closed-trade register (USD and INR)
@@ -397,15 +398,20 @@ def render_watch(run_dir: Path, mandate: dict, now_s: float) -> str:
     if not st:
         out.append("\nThe bot has not reported yet (its first report comes within a minute of starting).")
         return "\n".join(out)
+    events = _jsonl_tail(run_dir / "events.jsonl")
+    last = events[-1] if events else {}
     age = now_s - _dt.datetime.fromisoformat(st["updated_utc"]).timestamp()
     if st.get("halted"):
         state = f"STOPPED FOR GOOD ({st['halted']})"
+    elif last.get("kind") == "LOOP_STOPPED_BY_OPERATOR":
+        state = (f"STOPPED by you at {clock(last.get('ts_ms', 0))} IST"
+                 + (" (start it again with resume-live)" if live else ""))
     elif age < 180:
         state = f"RUNNING (last report {age:.0f} s ago)"
     else:
         state = f"NOT RESPONDING: last report {age / 60:.0f} min ago (is the Mac asleep or offline?)"
     nxt = _dt.datetime.fromisoformat(st["next_decision_utc"]).timestamp() * 1000
-    line = f"Bot: {state}   Next hourly check: {clock(nxt)} IST"
+    line = f"Bot: {state}" + (f"   Next hourly check: {clock(nxt)} IST" if state.startswith("RUNNING") else "")
     if st.get("entries_paused_until_utc"):
         line += f"   New trades paused until {clock(_dt.datetime.fromisoformat(st['entries_paused_until_utc']).timestamp() * 1000)} IST"
     out.append(line)
@@ -456,7 +462,7 @@ def render_watch(run_dir: Path, mandate: dict, now_s: float) -> str:
         out.append("CLOSED TRADES: none yet")
 
     shown, funding = [], None
-    for e in reversed(_jsonl_tail(run_dir / "events.jsonl")):
+    for e in reversed(events):
         when = f"  {clock(e.get('ts_ms', 0), '%d %b %H:%M:%S')}  "
         if e.get("kind") == "FUNDING":   # one line per 8-hourly funding round, not one per coin
             if funding and funding[0] == when:
@@ -482,32 +488,20 @@ def render_watch(run_dir: Path, mandate: dict, now_s: float) -> str:
 def _watch_target(mandate_path: Path | None) -> tuple[dict, Path]:
     """The bot to show: the given mandate, else the running live CoinDCX bot, else the live bot that
     reported most recently."""
-    if mandate_path is not None:
-        m, d = load_mandate(mandate_path)
+    path = mandate_path or _last_live_mandate()
+    if path is not None:
+        m, d = load_mandate(path)
         return m, run_dir_for(m, d)
-    try:
-        lock = str(json.loads(LIVE_LOCK.read_text()).get("mandate") or "")
-    except (OSError, ValueError, AttributeError):
-        lock = ""
-    seen = []
-    for p in sorted(DOCS.glob("mandate_live_coindcx_*.json")):
-        m, d = load_mandate(p)
-        rd = run_dir_for(m, d)
-        if lock and d.startswith(lock):
-            return m, rd
-        if (rd / "status.json").exists():
-            seen.append(((rd / "status.json").stat().st_mtime, m, rd))
-    if seen:
-        _, m, rd = max(seen, key=lambda s: s[0])
-        return m, rd
     raise SystemExit("No live bot has reported yet: start it with go-live. To view a practice bot add"
                      " --mandate docs/compounder_2026-11-25/<its mandate file>.")
 
 
 def cmd_watch(mandate_path: Path | None, every: float, once: bool) -> None:
-    """Read-only: reads the bot's files every few seconds; sends nothing anywhere, needs no key."""
+    """Read-only: reads the bot's files every few seconds; sends nothing anywhere, needs no key. Closes
+    by itself once the bot has been stopped."""
     import time as _time
     mandate, run_dir = _watch_target(mandate_path)
+    text = ""
     try:
         while True:
             try:
@@ -517,11 +511,14 @@ def cmd_watch(mandate_path: Path | None, every: float, once: bool) -> None:
             if once:
                 print(text)
                 return
+            if "Bot: STOPPED by you" in text:
+                print("\033[2J\033[H" + text + "\n\nThe bot is stopped, so this view has closed.", flush=True)
+                return
             print("\033[2J\033[H" + text + f"\n\nUpdates every {every:g} s. Ctrl+C closes this view; the bot"
                   " keeps running.", flush=True)
             _time.sleep(every)
     except KeyboardInterrupt:
-        print("\nView closed. The bot keeps running.")
+        print("\nView closed." + (" The bot keeps running." if "Bot: RUNNING" in text else ""))
 
 
 # ------------------------------------------------------------------ CoinDCX live
@@ -801,9 +798,6 @@ def cmd_dcx_activate(mandate: dict, digest: str, *, hint: bool = True) -> None:
 def cmd_dcx_go_live(strategy: str, equity_inr: float, max_loss_inr: float | None) -> None:
     """One command for the human: LIVE mandate (with the loss limit), one test trade, the typed
     activation, then the bot starts in the background and keeps running after Terminal is closed."""
-    import shutil
-    import subprocess
-    import time as _time
     if not sys.stdin.isatty():
         raise SystemExit("go-live must be run by a human in a terminal")
     _refuse_if_live_bot_running("go-live")
@@ -816,19 +810,71 @@ def cmd_dcx_go_live(strategy: str, equity_inr: float, max_loss_inr: float | None
     print("\n=== Step 2 of 3: switch on real trading ===")
     cmd_dcx_activate(mandate, digest, hint=False)
     print("\n=== Step 3 of 3: start the bot (runs 24/7, also after you close Terminal) ===")
+    _start_live_in_background(mandate, digest, path)
+
+
+def _last_live_mandate() -> Path | None:
+    """The mandate file of the running (or last) live CoinDCX bot: the one LIVE_LOCK names, else the
+    live bot that reported most recently."""
+    try:
+        lock = str(json.loads(LIVE_LOCK.read_text()).get("mandate") or "")
+    except (OSError, ValueError, AttributeError):
+        lock = ""
+    seen = []
+    for p in sorted(DOCS.glob("mandate_live_coindcx_*.json")):
+        m, d = load_mandate(p)
+        if lock and d.startswith(lock):
+            return p
+        status = run_dir_for(m, d) / "status.json"
+        if status.exists():
+            seen.append((status.stat().st_mtime, p))
+    return max(seen)[1] if seen else None
+
+
+def cmd_dcx_resume_live(mandate_path: Path | None) -> None:
+    """Start the live bot again after `stop`: the same activated mandate, loss floor and trade history;
+    no new test trade and no new phrase (the human typed it for exactly this mandate). Human only."""
+    from compounder.coindcx_live import CoinDCXLiveGate, LiveLocked
+    from compounder.ledger import Journal
+    if not sys.stdin.isatty():
+        raise SystemExit("resume-live must be run by a human in a terminal")
+    _refuse_if_live_bot_running("resume-live")
+    path = mandate_path or _last_live_mandate()
+    if path is None:
+        raise SystemExit("No live bot to resume: start one with go-live.")
+    mandate, digest = load_mandate(path)
+    d = run_dir_for(mandate, digest)
+    try:
+        CoinDCXLiveGate(mandate, digest, d / "activation_receipt.json", DCX_KEY_PATH, ROOT).verify()
+    except LiveLocked as exc:
+        raise SystemExit(f"Cannot resume this bot ({exc}). Start it with go-live instead.") from None
+    st = Journal(d).load()
+    if st is not None and st.halted:
+        raise SystemExit(f"This bot has stopped for good ({st.halted}); it will not trade again. Nothing started.")
+    print(f"Resuming the live bot: {mandate.get('label') or default_label(mandate)}")
+    _start_live_in_background(mandate, digest, path)
+
+
+def _start_live_in_background(mandate: dict, digest: str, path: Path) -> None:
+    """Start `live` detached (it keeps running after Terminal is closed; caffeinate keeps the Mac awake
+    while plugged in) and wait for its own first report."""
+    import shutil
+    import subprocess
+    import time as _time
     log = ROOT / "runtime" / "compounder" / "logs" / f"{path.stem}.log"
     log.parent.mkdir(parents=True, exist_ok=True)
     cmd = [sys.executable, str(Path(__file__).resolve()), "live", "--mandate", str(path)]
     if shutil.which("caffeinate"):
         cmd = ["caffeinate", "-is"] + cmd   # keeps the Mac awake while plugged in
+    status_path = run_dir_for(mandate, digest) / "status.json"
+    started = _time.time()
     with open(log, "ab") as out:
         proc = subprocess.Popen(cmd, cwd=str(ROOT), stdout=out, stderr=subprocess.STDOUT,
                                 stdin=subprocess.DEVNULL, start_new_session=True)
-    status_path = run_dir_for(mandate, digest) / "status.json"
-    for _ in range(60):
+    for _ in range(90):   # the bot's start-up check may wait for CoinDCX (15 s per retry)
         if proc.poll() is not None:
             raise SystemExit(f"The bot stopped right after starting. Send the end of {log}")
-        if status_path.exists():
+        if status_path.exists() and status_path.stat().st_mtime >= started - 1:   # its report, not an old one
             break
         _time.sleep(1)
     else:
@@ -845,17 +891,21 @@ def cmd_dcx_go_live(strategy: str, equity_inr: float, max_loss_inr: float | None
 
 
 def cmd_dcx_live(mandate: dict, digest: str) -> None:
+    import time as _time
     from compounder.coindcx_live import CoinDCXLiveGate
     from compounder.ledger import Journal
+    started = _time.time()
     d = run_dir_for(mandate, digest)
     CoinDCXLiveGate(mandate, digest, d / "activation_receipt.json", DCX_KEY_PATH, ROOT).verify()
     _refuse_if_live_bot_running("live")
+    stop = d / "STOP"
+    if stop.exists() and stop.stat().st_mtime < started:
+        stop.unlink()   # left by the last run's `stop`; starting the bot is the human's newer decision
     LIVE_LOCK.parent.mkdir(parents=True, exist_ok=True)
     import datetime as _dt
     LIVE_LOCK.write_text(json.dumps({"pid": os.getpid(), "mandate": digest[:10],
                                      "started_utc": _dt.datetime.now(_dt.timezone.utc).isoformat()}))
     import requests
-    import time as _time
     from compounder.market_data import DataError
     st = Journal(d).load()
     owned = {c: p["side"] * p["qty"] for c, p in (st.positions if st else {}).items()}
@@ -923,7 +973,7 @@ def main() -> None:
                                         "flatten", "reset-halt", "store-agent-key", "make-live-mandate",
                                         "activate-live", "live-preflight", "live", "board",
                                         "store-coindcx-key", "make-coindcx-mandate", "live-smoke-test",
-                                        "tax-report", "go-live", "watch"])
+                                        "tax-report", "go-live", "watch", "resume-live"])
     ap.add_argument("--mandate", type=Path, default=None)
     ap.add_argument("--account")
     ap.add_argument("--equity", type=float)
@@ -937,6 +987,8 @@ def main() -> None:
     a = ap.parse_args()
     if a.command == "watch":
         return cmd_watch(a.mandate, max(1.0, a.every), a.once)
+    if a.command == "resume-live":
+        return cmd_dcx_resume_live(a.mandate)
     a.mandate = a.mandate or DEFAULT_MANDATE
     if a.command == "store-coindcx-key":
         return cmd_store_coindcx_key()
